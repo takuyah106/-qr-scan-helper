@@ -7,21 +7,32 @@
 <!--
   汎用QRスキャナページ(データ保存なし・外部送信なし)
   読み取ったQR文字列を window.opener へ postMessage で渡すだけの道具です。
-  呼び出し元アプリ側で結果を利用します。
+  v2 (2026-07-12): iOS対応強化(video.play()明示・検出エンジン表示・終了ボタンの安全化)
 -->
 <style>
   body { margin: 0; background: #111; color: #fff; font-family: -apple-system, sans-serif; text-align: center; }
   #last { font-size: 17px; padding: 12px; min-height: 26px; background: #1b5e20; }
-  video { width: 100vw; height: 62vh; object-fit: cover; background: #000; }
+  video { width: 100vw; height: 58vh; object-fit: cover; background: #000; }
+  #engine { color: #9e9e9e; font-size: 12px; padding: 4px; }
   #err { color: #ff8a80; padding: 10px; font-size: 14px; min-height: 18px; }
-  button { font-size: 18px; padding: 14px 28px; border-radius: 12px; border: none; background: #e65100; color: #fff; margin: 12px; }
+  button { font-size: 18px; padding: 14px 28px; border-radius: 12px; border: none; background: #e65100; color: #fff; margin: 10px; }
+  #done { display: none; padding: 40px 20px; font-size: 18px; line-height: 1.8; }
 </style>
 </head>
 <body>
-<div id="last">ラベルにかざすと自動で読み取ります</div>
-<video id="v" autoplay playsinline muted></video>
-<div id="err"></div>
-<button id="closeBtn">スキャンを終了してアプリに戻る</button>
+<div id="scanUi">
+  <div id="last">ラベルにかざすと自動で読み取ります</div>
+  <video id="v" autoplay playsinline muted></video>
+  <div id="engine">準備中…</div>
+  <div id="err"></div>
+  <button id="closeBtn">スキャンを終了してアプリに戻る</button>
+</div>
+<div id="done">
+  ✅ スキャンを終了しました。<br><br>
+  <b>アプリの画面(タブ)に切り替えて</b><br>
+  「保存する」を押してください。<br><br>
+  <span style="color:#9e9e9e;font-size:14px">このタブはブラウザのタブ一覧から閉じられます。</span>
+</div>
 <script src="https://unpkg.com/jsqr@1.4.0/dist/jsQR.js"
         integrity="sha384-b5Ya4Bq3qCyz39m2ISh+4DxjAIljdeFwK/BsXLuj9gugaNwAcj/ia15fxNZL9Nlx"
         crossorigin="anonymous"></script>
@@ -29,7 +40,11 @@
 var v = document.getElementById('v');
 var err = document.getElementById('err');
 var last = document.getElementById('last');
+var engine = document.getElementById('engine');
 var lastHit = { t: '', at: 0 };
+var stream = null;
+var scanTimer = null;
+var frames = 0;
 
 function beep() {
   try {
@@ -61,40 +76,59 @@ function onHit(text) {
   }
 }
 
+// 終了: カメラを確実に停止→closeを試す→閉じられない環境(iOS Safari等)は案内画面へ
 document.getElementById('closeBtn').addEventListener('click', function () {
+  if (scanTimer) { clearInterval(scanTimer); scanTimer = null; }
+  if (stream) { stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); stream = null; }
   try { window.close(); } catch (e) {}
   setTimeout(function () {
-    err.textContent = 'このタブを閉じてアプリの画面に戻ってください。';
-  }, 300);
+    document.getElementById('scanUi').style.display = 'none';
+    document.getElementById('done').style.display = 'block';
+  }, 250);
 });
 
 navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false }).then(function (st) {
+  stream = st;
   v.srcObject = st;
+  // iOS Safariはautoplay属性だけでは再生が始まらないことがある→明示play(v2)
+  var p = v.play();
+  if (p && p.catch) p.catch(function () {});
   if (navigator.wakeLock && navigator.wakeLock.request) {
     navigator.wakeLock.request('screen').catch(function () {});
   }
   var det = ('BarcodeDetector' in window) ? new BarcodeDetector({ formats: ['qr_code'] }) : null;
+  var jsqrReady = (typeof window.jsQR === 'function');
+  if (det) engine.textContent = '検出エンジン: 標準(高速)';
+  else if (jsqrReady) engine.textContent = '検出エンジン: 互換(jsQR)';
+  else engine.textContent = '⚠️ 読み取りエンジンを読み込めませんでした。通信環境を確認して開き直してください。';
   var cv = document.createElement('canvas');
-  setInterval(function () {
-    if (!v.videoWidth) return;
+  scanTimer = setInterval(function () {
+    if (!v.videoWidth) { engine.textContent += ''; return; }
+    frames++;
+    if (frames % 8 === 0) {
+      var base = det ? '検出エンジン: 標準(高速)' : (jsqrReady ? '検出エンジン: 互換(jsQR)' : '⚠️ エンジン未読込');
+      engine.textContent = base + ' ・スキャン中' + '・・・'.slice(0, (frames / 8) % 3 + 1);
+    }
     if (det) {
       det.detect(v).then(function (cs) {
         if (cs.length && cs[0].rawValue) onHit(cs[0].rawValue);
       }).catch(function () {});
       return;
     }
-    var s = Math.min(1, 640 / v.videoWidth);
+    if (!jsqrReady) return;
+    var s = Math.min(1, 800 / v.videoWidth);
     cv.width = v.videoWidth * s; cv.height = v.videoHeight * s;
-    var cx = cv.getContext('2d');
+    var cx = cv.getContext('2d', { willReadFrequently: true });
     cx.drawImage(v, 0, 0, cv.width, cv.height);
     try {
       var d = cx.getImageData(0, 0, cv.width, cv.height);
-      var q = window.jsQR ? jsQR(d.data, cv.width, cv.height) : null;
+      var q = jsQR(d.data, cv.width, cv.height, { inversionAttempts: 'attemptBoth' });
       if (q && q.data) onHit(q.data);
     } catch (e) {}
-  }, 250);
+  }, 300);
 }).catch(function (e) {
   err.textContent = 'カメラを起動できませんでした(' + e.name + ')。ブラウザのカメラ許可を確認するか、アプリの「QRを写真で読み取る」をご利用ください。';
+  engine.textContent = '';
 });
 </script>
 </body>
