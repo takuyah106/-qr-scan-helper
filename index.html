@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>QRスキャナ</title>
+<!--
+  汎用QRスキャナページ(データ保存なし・外部送信なし)
+  読み取ったQR文字列を window.opener へ postMessage で渡すだけの道具です。
+  呼び出し元アプリ側で結果を利用します。
+-->
+<style>
+  body { margin: 0; background: #111; color: #fff; font-family: -apple-system, sans-serif; text-align: center; }
+  #last { font-size: 17px; padding: 12px; min-height: 26px; background: #1b5e20; }
+  video { width: 100vw; height: 62vh; object-fit: cover; background: #000; }
+  #err { color: #ff8a80; padding: 10px; font-size: 14px; min-height: 18px; }
+  button { font-size: 18px; padding: 14px 28px; border-radius: 12px; border: none; background: #e65100; color: #fff; margin: 12px; }
+</style>
+</head>
+<body>
+<div id="last">ラベルにかざすと自動で読み取ります</div>
+<video id="v" autoplay playsinline muted></video>
+<div id="err"></div>
+<button id="closeBtn">スキャンを終了してアプリに戻る</button>
+<script src="https://unpkg.com/jsqr@1.4.0/dist/jsQR.js"
+        integrity="sha384-b5Ya4Bq3qCyz39m2ISh+4DxjAIljdeFwK/BsXLuj9gugaNwAcj/ia15fxNZL9Nlx"
+        crossorigin="anonymous"></script>
+<script>
+var v = document.getElementById('v');
+var err = document.getElementById('err');
+var last = document.getElementById('last');
+var lastHit = { t: '', at: 0 };
+
+function beep() {
+  try {
+    var c = new (window.AudioContext || window.webkitAudioContext)();
+    var o = c.createOscillator(); o.type = 'sine'; o.frequency.value = 1200;
+    o.connect(c.destination); o.start();
+    setTimeout(function () { o.stop(); c.close(); }, 120);
+  } catch (e) {}
+  if (navigator.vibrate) navigator.vibrate(80);
+}
+
+// アプリ側からの受領応答(✅ ◯◯ +1)を表示
+window.addEventListener('message', function (e) {
+  if (e.data && e.data.type === 'inv-qr-ack' && typeof e.data.msg === 'string') {
+    last.textContent = e.data.msg;
+  }
+});
+
+function onHit(text) {
+  var now = Date.now();
+  if (text === lastHit.t && now - lastHit.at < 1500) return; // 連続二重読み防止
+  lastHit = { t: text, at: now };
+  beep();
+  if (window.opener) {
+    try { window.opener.postMessage({ type: 'inv-qr', text: String(text) }, '*'); } catch (e2) {}
+    last.textContent = '読み取り: ' + text;
+  } else {
+    last.textContent = '読み取り: ' + text + '(呼び出し元アプリが見つかりません)';
+  }
+}
+
+document.getElementById('closeBtn').addEventListener('click', function () {
+  try { window.close(); } catch (e) {}
+  setTimeout(function () {
+    err.textContent = 'このタブを閉じてアプリの画面に戻ってください。';
+  }, 300);
+});
+
+navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false }).then(function (st) {
+  v.srcObject = st;
+  if (navigator.wakeLock && navigator.wakeLock.request) {
+    navigator.wakeLock.request('screen').catch(function () {});
+  }
+  var det = ('BarcodeDetector' in window) ? new BarcodeDetector({ formats: ['qr_code'] }) : null;
+  var cv = document.createElement('canvas');
+  setInterval(function () {
+    if (!v.videoWidth) return;
+    if (det) {
+      det.detect(v).then(function (cs) {
+        if (cs.length && cs[0].rawValue) onHit(cs[0].rawValue);
+      }).catch(function () {});
+      return;
+    }
+    var s = Math.min(1, 640 / v.videoWidth);
+    cv.width = v.videoWidth * s; cv.height = v.videoHeight * s;
+    var cx = cv.getContext('2d');
+    cx.drawImage(v, 0, 0, cv.width, cv.height);
+    try {
+      var d = cx.getImageData(0, 0, cv.width, cv.height);
+      var q = window.jsQR ? jsQR(d.data, cv.width, cv.height) : null;
+      if (q && q.data) onHit(q.data);
+    } catch (e) {}
+  }, 250);
+}).catch(function (e) {
+  err.textContent = 'カメラを起動できませんでした(' + e.name + ')。ブラウザのカメラ許可を確認するか、アプリの「QRを写真で読み取る」をご利用ください。';
+});
+</script>
+</body>
+</html>
