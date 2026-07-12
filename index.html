@@ -6,33 +6,27 @@
 <title>QRスキャナ</title>
 <!--
   汎用QRスキャナページ(データ保存なし・外部送信なし)
-  読み取ったQR文字列を window.opener へ postMessage で渡すだけの道具です。
-  v2 (2026-07-12): iOS対応強化(video.play()明示・検出エンジン表示・終了ボタンの安全化)
+  v3 (2026-07-12): タブレス方式。呼び出し元が ?return=<戻り先URL>&names=<SKU:名前,...> 付きで
+  同一タブ遷移してくる。読み取った数を集計し、終了時に return先へ ?scan=t<ts>;SKU:qty,... を付けて戻る。
+  iOSのタブ切替問題(別タブ方式だとアプリに戻れない)への恒久対応。
 -->
 <style>
   body { margin: 0; background: #111; color: #fff; font-family: -apple-system, sans-serif; text-align: center; }
   #last { font-size: 17px; padding: 12px; min-height: 26px; background: #1b5e20; }
-  video { width: 100vw; height: 58vh; object-fit: cover; background: #000; }
+  video { width: 100vw; height: 46vh; object-fit: cover; background: #000; }
   #engine { color: #9e9e9e; font-size: 12px; padding: 4px; }
-  #err { color: #ff8a80; padding: 10px; font-size: 14px; min-height: 18px; }
-  button { font-size: 18px; padding: 14px 28px; border-radius: 12px; border: none; background: #e65100; color: #fff; margin: 10px; }
-  #done { display: none; padding: 40px 20px; font-size: 18px; line-height: 1.8; }
+  #err { color: #ff8a80; padding: 8px; font-size: 14px; min-height: 16px; }
+  #tally { text-align: left; max-width: 480px; margin: 0 auto; padding: 6px 16px; font-size: 16px; line-height: 1.7; max-height: 18vh; overflow-y: auto; }
+  button { font-size: 18px; padding: 14px 28px; border-radius: 12px; border: none; background: #e65100; color: #fff; margin: 8px; }
 </style>
 </head>
 <body>
-<div id="scanUi">
-  <div id="last">ラベルにかざすと自動で読み取ります</div>
-  <video id="v" autoplay playsinline muted></video>
-  <div id="engine">準備中…</div>
-  <div id="err"></div>
-  <button id="closeBtn">スキャンを終了してアプリに戻る</button>
-</div>
-<div id="done">
-  ✅ スキャンを終了しました。<br><br>
-  <b>アプリの画面(タブ)に切り替えて</b><br>
-  「保存する」を押してください。<br><br>
-  <span style="color:#9e9e9e;font-size:14px">このタブはブラウザのタブ一覧から閉じられます。</span>
-</div>
+<div id="last">ラベルにかざすと自動で読み取ります</div>
+<video id="v" autoplay playsinline muted></video>
+<div id="engine">準備中…</div>
+<div id="tally"></div>
+<div id="err"></div>
+<button id="doneBtn">読み取り終了 → アプリに戻って保存</button>
 <script src="https://unpkg.com/jsqr@1.4.0/dist/jsQR.js"
         integrity="sha384-b5Ya4Bq3qCyz39m2ISh+4DxjAIljdeFwK/BsXLuj9gugaNwAcj/ia15fxNZL9Nlx"
         crossorigin="anonymous"></script>
@@ -41,10 +35,36 @@ var v = document.getElementById('v');
 var err = document.getElementById('err');
 var last = document.getElementById('last');
 var engine = document.getElementById('engine');
+var tallyEl = document.getElementById('tally');
+
+// ---- 呼び出しパラメータ ----
+var params = new URLSearchParams(location.search);
+var returnUrl = params.get('return') || '';
+// 戻り先はGoogle Apps ScriptのWeb Appに限定(公開ページのopen redirect悪用防止)
+var okReturn = /^https:\/\/script\.google\.com\/macros\//.test(returnUrl);
+var NAMES = {};
+(params.get('names') || '').split(',').forEach(function (p) {
+  var i = p.indexOf(':');
+  if (i > 0) NAMES[p.slice(0, i)] = p.slice(i + 1);
+});
+if (!okReturn) {
+  err.textContent = 'このページはアプリの「バーコード/QRで数える」ボタンから開いてください。';
+}
+
+// ---- 集計 ----
+var counts = {};
+var order = [];
 var lastHit = { t: '', at: 0 };
 var stream = null;
-var scanTimer = null;
-var frames = 0;
+
+function renderTally() {
+  tallyEl.textContent = '';
+  order.forEach(function (sku) {
+    var div = document.createElement('div');
+    div.textContent = '・' + (NAMES[sku] || sku) + ' × ' + counts[sku];
+    tallyEl.appendChild(div);
+  });
+}
 
 function beep() {
   try {
@@ -56,59 +76,42 @@ function beep() {
   if (navigator.vibrate) navigator.vibrate(80);
 }
 
-// アプリ側からの受領応答(✅ ◯◯ +1)を表示
-window.addEventListener('message', function (e) {
-  if (e.data && e.data.type === 'inv-qr-ack' && typeof e.data.msg === 'string') {
-    last.textContent = e.data.msg;
-  }
-});
-
 function onHit(text) {
   var now = Date.now();
+  text = String(text).trim();
   if (text === lastHit.t && now - lastHit.at < 1500) return; // 連続二重読み防止
   lastHit = { t: text, at: now };
   beep();
-  if (window.opener) {
-    try { window.opener.postMessage({ type: 'inv-qr', text: String(text) }, '*'); } catch (e2) {}
-    last.textContent = '読み取り: ' + text;
-  } else {
-    last.textContent = '読み取り: ' + text + '(呼び出し元アプリが見つかりません)';
-  }
+  if (!counts[text]) { counts[text] = 0; order.push(text); }
+  counts[text]++;
+  last.textContent = '✅ ' + (NAMES[text] || text) + ' +1(合計 ' + counts[text] + ')';
+  renderTally();
 }
 
-// 終了: カメラを確実に停止→closeを試す→閉じられない環境(iOS Safari等)は案内画面へ
-document.getElementById('closeBtn').addEventListener('click', function () {
-  if (scanTimer) { clearInterval(scanTimer); scanTimer = null; }
+// ---- 終了: カメラ停止→スキャン結果をURLに載せてアプリへ戻る ----
+document.getElementById('doneBtn').addEventListener('click', function () {
   if (stream) { stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); stream = null; }
-  try { window.close(); } catch (e) {}
-  setTimeout(function () {
-    document.getElementById('scanUi').style.display = 'none';
-    document.getElementById('done').style.display = 'block';
-  }, 250);
+  if (!okReturn) { err.textContent = '戻り先が不明です。ブラウザの「戻る」でアプリへ戻ってください。'; return; }
+  var payload = 't' + Date.now() + ';' + order.map(function (k) { return k + ':' + counts[k]; }).join(',');
+  var sep = returnUrl.indexOf('?') >= 0 ? '&' : '?';
+  location.href = returnUrl + sep + 'scan=' + encodeURIComponent(payload);
 });
 
+// ---- カメラ+検出ループ ----
 navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false }).then(function (st) {
   stream = st;
   v.srcObject = st;
-  // iOS Safariはautoplay属性だけでは再生が始まらないことがある→明示play(v2)
-  var p = v.play();
+  var p = v.play(); // iOS Safariはautoplay属性だけでは再生が始まらないことがある
   if (p && p.catch) p.catch(function () {});
   if (navigator.wakeLock && navigator.wakeLock.request) {
     navigator.wakeLock.request('screen').catch(function () {});
   }
   var det = ('BarcodeDetector' in window) ? new BarcodeDetector({ formats: ['qr_code'] }) : null;
   var jsqrReady = (typeof window.jsQR === 'function');
-  if (det) engine.textContent = '検出エンジン: 標準(高速)';
-  else if (jsqrReady) engine.textContent = '検出エンジン: 互換(jsQR)';
-  else engine.textContent = '⚠️ 読み取りエンジンを読み込めませんでした。通信環境を確認して開き直してください。';
+  engine.textContent = det ? '検出エンジン: 標準(高速)' : (jsqrReady ? '検出エンジン: 互換(jsQR)' : '⚠️ 読み取りエンジンを読み込めませんでした。通信環境を確認して開き直してください。');
   var cv = document.createElement('canvas');
-  scanTimer = setInterval(function () {
-    if (!v.videoWidth) { engine.textContent += ''; return; }
-    frames++;
-    if (frames % 8 === 0) {
-      var base = det ? '検出エンジン: 標準(高速)' : (jsqrReady ? '検出エンジン: 互換(jsQR)' : '⚠️ エンジン未読込');
-      engine.textContent = base + ' ・スキャン中' + '・・・'.slice(0, (frames / 8) % 3 + 1);
-    }
+  setInterval(function () {
+    if (!v.videoWidth) return;
     if (det) {
       det.detect(v).then(function (cs) {
         if (cs.length && cs[0].rawValue) onHit(cs[0].rawValue);
