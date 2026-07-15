@@ -3,12 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-<title>QRスキャナ</title>
+<title>QR・バーコードスキャナ</title>
 <!--
-  汎用QRスキャナページ(データ保存なし・外部送信なし)
+  汎用QR/バーコードスキャナページ(データ保存なし・外部送信なし)
   v3 (2026-07-12): タブレス方式。呼び出し元が ?return=<戻り先URL>&names=<SKU:名前,...> 付きで
   同一タブ遷移してくる。読み取った数を集計し、終了時に return先へ ?scan=t<ts>;SKU:qty,... を付けて戻る。
   iOSのタブ切替問題(別タブ方式だとアプリに戻れない)への恒久対応。
+  v4 (2026-07-15): BarcodeDetector対応環境でJAN(EAN-13/8)・UPC・CODE128・ITFも読み取り可能に
+  (市販品はメーカーバーコード直読み=ラベル貼付不要)。非対応環境はjsQRフォールバック(QRのみ・従来通り)。
 -->
 <style>
   body { margin: 0; background: #111; color: #fff; font-family: -apple-system, sans-serif; text-align: center; }
@@ -106,9 +108,26 @@ navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audi
   if (navigator.wakeLock && navigator.wakeLock.request) {
     navigator.wakeLock.request('screen').catch(function () {});
   }
-  var det = ('BarcodeDetector' in window) ? new BarcodeDetector({ formats: ['qr_code'] }) : null;
+  // v4: 対応フォーマットを動的判定(QR+JAN等の1次元バーコード)。判定完了までの短時間はjsQR経路が生きる
+  var det = null;
   var jsqrReady = (typeof window.jsQR === 'function');
-  engine.textContent = det ? '検出エンジン: 標準(高速)' : (jsqrReady ? '検出エンジン: 互換(jsQR)' : '⚠️ 読み取りエンジンを読み込めませんでした。通信環境を確認して開き直してください。');
+  engine.textContent = jsqrReady ? '検出エンジン: 互換(jsQR)' : '準備中…';
+  if ('BarcodeDetector' in window && BarcodeDetector.getSupportedFormats) {
+    BarcodeDetector.getSupportedFormats().then(function (fs) {
+      var want = ['qr_code', 'ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'itf'];
+      var use = want.filter(function (f) { return fs.indexOf(f) >= 0; });
+      if (use.length) {
+        det = new BarcodeDetector({ formats: use });
+        engine.textContent = '検出エンジン: 標準(QR' + (use.length > 1 ? '+バーコード' : '') + ')';
+      } else if (!jsqrReady) { // 対応形式ゼロ+jsQR未ロード=読み取り不能を明示(MSH WARN対応)
+        engine.textContent = '⚠️ 対応バーコード形式が見つかりません。アプリの「QRを写真で読み取る」をご利用ください。';
+      }
+    }).catch(function () {
+      if (!jsqrReady) engine.textContent = '⚠️ 読み取りエンジンを初期化できませんでした。ページを開き直してください。';
+    });
+  } else if (!jsqrReady) {
+    engine.textContent = '⚠️ 読み取りエンジンを読み込めませんでした。通信環境を確認して開き直してください。';
+  }
   var cv = document.createElement('canvas');
   setInterval(function () {
     if (!v.videoWidth) return;
